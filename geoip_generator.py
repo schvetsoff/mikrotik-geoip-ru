@@ -9,7 +9,8 @@ Also generates coverage comparison against existing CountryIPBlocks.rsc.
 from __future__ import annotations
 
 import os
-import sys
+import os, sys
+THRESHOLD_PERCENT_CHANGE = float(os.getenv("THRESHOLD_PERCENT_CHANGE", "0.5"))  # 50% change threshold for safety.
 import tempfile
 import pathlib
 import urllib.request
@@ -37,24 +38,52 @@ def download_upstream(url: str) -> str:
 
 
 def parse_cidr_list(content: str) -> List[ipaddress.IPv4Network]:
+    """Parse a raw string of CIDR blocks.
+
+    The function performs strict validation and provides detailed error
+    messages for malformed lines, IPv6 addresses, duplicate entries and an
+    empty result.  Parsing stops on the first failure to avoid silently
+    discarding data.
+    """
     nets: Set[ipaddress.IPv4Network] = set()
+    seen: Set[ipaddress.IPv4Network] = set()
+    duplicates: List[ipaddress.IPv4Network] = []
     for lineno, raw in enumerate(content.splitlines(), start=1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         try:
             net = ipaddress.IPv4Network(line, strict=True)
-        except Exception as exc:  # pragma: no cover - malformed lines
-            continue
-        nets.add(net)
-    sorted_nets = sorted(nets, key=lambda n: (int(n.network_address), n.prefixlen))
-    return sorted_nets
+        except ValueError as exc:  # pragma: no cover - malformed lines
+            if ":" in line:
+                raise ValueError(
+                    f"IPv6 addresses are not allowed (line {lineno}: '{line}')"
+                ) from exc
+            else:
+                raise ValueError(
+                    f"Malformed CIDR at line {lineno}: '{line}'. Error: {exc}"
+                ) from exc
+        if net in seen:
+            duplicates.append(net)
+        else:
+            seen.add(net)
+    if duplicates:
+        dup_str = ", ".join(
+            str(n) for n in sorted(set(duplicates), key=lambda n: (int(n.network_address), n.prefixlen))
+        )
+        raise ValueError(f"Duplicate CIDR entries found: {dup_str}")
+    if not seen:
+        raise ValueError("No valid CIDR entries found")
+    return sorted(seen, key=lambda n: (int(n.network_address), n.prefixlen))
 
 
 def generate_rsc(networks: List[ipaddress.IPv4Network]) -> str:
     lines = ["/ip firewall address-list"]
     for net in networks:
-        lines.append(f"add address={net} comment=\"RUSSIAN FEDERATION\" disabled=no dynamic=no list=geoip-ru-ipv4")
+        # The list name must match the router configuration: CountryIPBlocks
+        lines.append(
+            f"add address={net} comment=\\\"RUSSIAN FEDERATION\\\" disabled=no dynamic=no list=CountryIPBlocks"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -74,23 +103,33 @@ def write_atomic(path: pathlib.Path, content: str) -> None:
 
 
 def load_rsc_networks(rsc_path: pathlib.Path) -> List[ipaddress.IPv4Network]:
+    """Parse a RouterOS RSC file and extract IPv4 networks.
+
+    The function handles line continuations (backslash + newline), ignores
+    unrelated commands, and raises an error if an ``add`` command contains
+    an invalid or non‑IPv4 address.  Duplicate entries are deduped but the
+    resulting list is deterministic.
+    """
     with open(rsc_path, "r", encoding="utf-8") as f:
         raw = f.read()
-    collapsed = "".join(line.strip() for line in raw.splitlines())
-    nets: List[ipaddress.IPv4Network] = []
+
+    # Remove line continuations: backslash followed by optional spaces and a newline.
+    collapsed = re.sub(r"\\\s*\n\s*", "", raw)
+    nets_set: Set[ipaddress.IPv4Network] = set()
     for part in collapsed.split("add"):
         if not part:
             continue
-        m = re.search(r"address=([^\\s]+)", part)
+        m = re.search(r"address=([^\s]+)", part)
         if not m:
+            # No address found – ignore this add command.
             continue
         addr_str = m.group(1)
         try:
             net = ipaddress.IPv4Network(addr_str, strict=True)
-        except Exception:
-            continue
-        nets.append(net)
-    return nets
+        except ValueError as exc:  # pragma: no cover - malformed address
+            raise ValueError(f"Malformed address '{addr_str}' in RSC file {rsc_path}: {exc}") from exc
+        nets_set.add(net)
+    return sorted(nets_set, key=lambda n: (int(n.network_address), n.prefixlen))
 
 
 def collapse_networks(nets: List[ipaddress.IPv4Network]) -> List[ipaddress.IPv4Network]:

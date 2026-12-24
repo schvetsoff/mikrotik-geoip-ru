@@ -2,7 +2,7 @@
 
 ## Current Stage
 - Documentation foundation created.
-- No code, tests, or CI workflows added yet.
+- Code, unit tests, and a local generator script have been implemented.
 
 ## Artifact Format Definition
 The mandatory RouterOS `.rsc` format is defined in AGENTS.md and ARCHITECTURE.md. All future generators must produce a script that starts with `/ip firewall address-list` and includes one `add` command per IPv4 CIDR, each containing the five required fields.
